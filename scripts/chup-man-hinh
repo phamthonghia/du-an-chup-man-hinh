@@ -1,0 +1,35 @@
+#!/data/data/com.termux/files/usr/bin/bash
+
+OUT_DIR="/sdcard/Pictures/TermuxSnap"
+mkdir -p "$OUT_DIR"
+
+TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
+OUT_FILE="$OUT_DIR/screenshot_${TIMESTAMP}.png"
+
+# Cách 1: Dùng Termux:API nếu đã cài ứng dụng Termux:API và gói termux-api
+if command -v termux-screenshot >/dev/null 2>&1; then
+    if termux-screenshot -f "$OUT_FILE" 2>/dev/null && [ -s "$OUT_FILE" ]; then
+        termux-toast "Đã chụp màn hình: $OUT_FILE" 2>/dev/null || true
+        echo "Đã lưu ảnh tại: $OUT_FILE"
+        exit 0
+    fi
+fi
+
+# Cách 2: Dự phòng bằng screencap (cần root hoặc ADB tcpip/shell)
+if command -v screencap >/dev/null 2>&1; then
+    if screencap -p "$OUT_FILE" 2>/dev/null && [ -s "$OUT_FILE" ]; then
+        termux-toast "Đã chụp màn hình: $OUT_FILE" 2>/dev/null || true
+        echo "Đã lưu ảnh tại: $OUT_FILE"
+        exit 0
+    fi
+fi
+
+# Dọn file rỗng nếu chụp thất bại
+[ -f "$OUT_FILE" ] && [ ! -s "$OUT_FILE" ] && rm -f "$OUT_FILE"
+
+echo "Không thể chụp màn hình trực tiếp từ Termux."
+echo "Kiểm tra các điều kiện sau:"
+echo "1. Chạy: termux-setup-storage (để cấp quyền ghi vào /sdcard/Pictures)."
+echo "2. Cài app Termux:API + chạy: pkg install termux-api"
+echo "3. Hoặc dùng nút nổi/MediaProjection trong app Android nếu máy không có quyền chụp qua shell."
+exit 1
