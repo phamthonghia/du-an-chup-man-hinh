@@ -38,6 +38,7 @@ import kotlin.math.abs
 class FloatingScreenshotService : Service() {
 
     companion object {
+        const val ACTION_START = "com.example.quicksnap.ACTION_START"
         const val EXTRA_RESULT_CODE = "EXTRA_RESULT_CODE"
         const val EXTRA_RESULT_DATA = "EXTRA_RESULT_DATA"
         const val EXTRA_DATA = "EXTRA_DATA"
