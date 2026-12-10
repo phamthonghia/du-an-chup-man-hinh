@@ -14,6 +14,7 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -41,15 +42,15 @@ class FloatingScreenshotService : Service() {
     private var imageReader: ImageReader? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isCapturing = false
-    private var isCallbackRegistered = false
+    private var screenWidth = 0
+    private var screenHeight = 0
+    private var screenDensity = 0
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             super.onStop()
             mainHandler.post {
-                cleanupCapture()
-                mediaProjection = null
-                isCallbackRegistered = false
+                releaseProjectionResources()
             }
         }
     }
@@ -82,19 +83,49 @@ class FloatingScreenshotService : Service() {
             }
 
             if (resultCode == Activity.RESULT_OK && data != null) {
-                mediaProjection?.unregisterCallback(projectionCallback)
-                mediaProjection?.stop()
-                isCallbackRegistered = false
-
-                val projectionManager =
-                    getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                val projection = projectionManager.getMediaProjection(resultCode, data)
-                projection.registerCallback(projectionCallback, mainHandler)
-                isCallbackRegistered = true
-                mediaProjection = projection
+                setupPersistentProjection(resultCode, data)
             }
         }
         return START_STICKY
+    }
+
+    private fun setupPersistentProjection(resultCode: Int, data: Intent) {
+        releaseProjectionResources()
+
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(metrics)
+        screenWidth = metrics.widthPixels
+        screenHeight = metrics.heightPixels
+        screenDensity = metrics.densityDpi
+
+        val projectionManager =
+            getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val projection = projectionManager.getMediaProjection(resultCode, data)
+        projection.registerCallback(projectionCallback, mainHandler)
+
+        val reader = ImageReader.newInstance(screenWidth, screenHeight, PixelFormat.RGBA_8888, 3)
+        // Lắng nghe liên tục để buffer luôn sẵn sàng, tránh kẹt frame trên Android 14+
+        reader.setOnImageAvailableListener({ r ->
+            if (!isCapturing) {
+                r.acquireLatestImage()?.close()
+            }
+        }, mainHandler)
+
+        val display = projection.createVirtualDisplay(
+            "QuickSnapPersistentDisplay",
+            screenWidth,
+            screenHeight,
+            screenDensity,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            reader.surface,
+            null,
+            mainHandler
+        )
+
+        mediaProjection = projection
+        imageReader = reader
+        virtualDisplay = display
     }
 
     private fun startForegroundServiceNotification() {
@@ -206,66 +237,38 @@ class FloatingScreenshotService : Service() {
 
     private fun captureAndSaveDirect() {
         if (isCapturing) return
-        val projection = mediaProjection
-        if (projection == null) {
-            Toast.makeText(this, "Vui lòng mở app cấp quyền chụp màn hình trước", Toast.LENGTH_SHORT).show()
+        val reader = imageReader
+        if (mediaProjection == null || reader == null) {
+            Toast.makeText(this, "Phiên chụp đã dừng, vui lòng mở app bật lại 1 lần", Toast.LENGTH_SHORT).show()
             return
         }
 
-        if (!isCallbackRegistered) {
-            projection.registerCallback(projectionCallback, mainHandler)
-            isCallbackRegistered = true
-        }
-
         isCapturing = true
+        // Ẩn nút nổi để ảnh chụp không bị dính icon camera
         floatingView?.visibility = View.INVISIBLE
 
+        // Đợi 90ms cho hệ thống vẽ lại màn hình sạch nút nổi (tự tạo 1 frame mới trong ImageReader)
         mainHandler.postDelayed({
             try {
-                val metrics = DisplayMetrics()
-                @Suppress("DEPRECATION")
-                windowManager.defaultDisplay.getRealMetrics(metrics)
-                val width = metrics.widthPixels
-                val height = metrics.heightPixels
-                val density = metrics.densityDpi
-
-                val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-                imageReader = reader
-
-                virtualDisplay = projection.createVirtualDisplay(
-                    "QuickSnapCapture",
-                    width,
-                    height,
-                    density,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                    reader.surface,
-                    null,
-                    mainHandler
-                )
-
-                mainHandler.postDelayed({
-                    try {
-                        val image = reader.acquireLatestImage()
-                        if (image != null) {
-                            val bitmap = imageToBitmap(image, width, height)
-                            image.close()
-                            saveBitmapToGallery(bitmap)
-                            bitmap.recycle()
-                        } else {
-                            Toast.makeText(this, "Không lấy được khung hình, thử lại", Toast.LENGTH_SHORT).show()
-                        }
-                    } finally {
-                        cleanupCapture()
-                    }
-                }, 180)
+                val image = reader.acquireLatestImage()
+                if (image != null) {
+                    val bitmap = imageToBitmap(image, screenWidth, screenHeight)
+                    image.close()
+                    saveBitmapToGallery(bitmap)
+                    bitmap.recycle()
+                } else {
+                    Toast.makeText(this, "Chưa bắt được khung hình, bấm lại phát nữa", Toast.LENGTH_SHORT).show()
+                }
             } catch (e: Exception) {
-                cleanupCapture()
                 Toast.makeText(this, "Lỗi chụp: ${e.message}", Toast.LENGTH_SHORT).show()
+            } finally {
+                floatingView?.visibility = View.VISIBLE
+                isCapturing = false
             }
-        }, 120)
+        }, 90)
     }
 
-    private fun imageToBitmap(image: android.media.Image, width: Int, height: Int): Bitmap {
+    private fun imageToBitmap(image: Image, width: Int, height: Int): Bitmap {
         val plane = image.planes[0]
         val buffer = plane.buffer
         val pixelStride = plane.pixelStride
@@ -319,23 +322,22 @@ class FloatingScreenshotService : Service() {
         }
     }
 
-    private fun cleanupCapture() {
+    private fun releaseProjectionResources() {
         virtualDisplay?.release()
         virtualDisplay = null
+        imageReader?.setOnImageAvailableListener(null, null)
         imageReader?.close()
         imageReader = null
-        floatingView?.visibility = View.VISIBLE
-        isCapturing = false
-    }
-
-    override fun onDestroy() {
-        cleanupCapture()
-        if (isCallbackRegistered) {
+        try {
             mediaProjection?.unregisterCallback(projectionCallback)
-            isCallbackRegistered = false
+        } catch (_: Exception) {
         }
         mediaProjection?.stop()
         mediaProjection = null
+    }
+
+    override fun onDestroy() {
+        releaseProjectionResources()
         if (floatingView != null) {
             windowManager.removeView(floatingView)
             floatingView = null
