@@ -41,6 +41,18 @@ class FloatingScreenshotService : Service() {
     private var imageReader: ImageReader? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isCapturing = false
+    private var isCallbackRegistered = false
+
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            super.onStop()
+            mainHandler.post {
+                cleanupCapture()
+                mediaProjection = null
+                isCallbackRegistered = false
+            }
+        }
+    }
 
     companion object {
         const val ACTION_START = "com.example.quicksnap.ACTION_START"
@@ -70,10 +82,16 @@ class FloatingScreenshotService : Service() {
             }
 
             if (resultCode == Activity.RESULT_OK && data != null) {
+                mediaProjection?.unregisterCallback(projectionCallback)
                 mediaProjection?.stop()
+                isCallbackRegistered = false
+
                 val projectionManager =
                     getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                mediaProjection = projectionManager.getMediaProjection(resultCode, data)
+                val projection = projectionManager.getMediaProjection(resultCode, data)
+                projection.registerCallback(projectionCallback, mainHandler)
+                isCallbackRegistered = true
+                mediaProjection = projection
             }
         }
         return START_STICKY
@@ -104,13 +122,11 @@ class FloatingScreenshotService : Service() {
             .build()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            } else {
-                @Suppress("DEPRECATION")
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            }
-            startForeground(NOTIFICATION_ID, notification, serviceType)
+            )
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -196,6 +212,11 @@ class FloatingScreenshotService : Service() {
             return
         }
 
+        if (!isCallbackRegistered) {
+            projection.registerCallback(projectionCallback, mainHandler)
+            isCallbackRegistered = true
+        }
+
         isCapturing = true
         floatingView?.visibility = View.INVISIBLE
 
@@ -230,11 +251,13 @@ class FloatingScreenshotService : Service() {
                             image.close()
                             saveBitmapToGallery(bitmap)
                             bitmap.recycle()
+                        } else {
+                            Toast.makeText(this, "Không lấy được khung hình, thử lại", Toast.LENGTH_SHORT).show()
                         }
                     } finally {
                         cleanupCapture()
                     }
-                }, 150)
+                }, 180)
             } catch (e: Exception) {
                 cleanupCapture()
                 Toast.makeText(this, "Lỗi chụp: ${e.message}", Toast.LENGTH_SHORT).show()
@@ -307,7 +330,12 @@ class FloatingScreenshotService : Service() {
 
     override fun onDestroy() {
         cleanupCapture()
+        if (isCallbackRegistered) {
+            mediaProjection?.unregisterCallback(projectionCallback)
+            isCallbackRegistered = false
+        }
         mediaProjection?.stop()
+        mediaProjection = null
         if (floatingView != null) {
             windowManager.removeView(floatingView)
             floatingView = null
